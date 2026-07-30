@@ -3,10 +3,12 @@ package guard
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"strings"
+	"syscall"
 )
 
 // Entry is one line of a mount table that we care about.
@@ -15,6 +17,33 @@ type Entry struct {
 	MountPoint string
 	FSType     string
 }
+
+// Usage is a single measurement taken on a mount point.
+type Usage struct {
+	Path       string
+	MountPoint string
+	Total      uint64
+	Free       uint64
+	Used       uint64
+	Percent    float64
+}
+
+// ErrExceeded is the sentinel matched by ExceededError.
+var ErrExceeded = errors.New("disk usage above threshold")
+
+// ExceededError carries the numbers that tripped the threshold.
+type ExceededError struct {
+	MountPoint string
+	Percent    float64
+	Max        float64
+}
+
+func (e *ExceededError) Error() string {
+	return fmt.Sprintf("%s at %.1f%%, limit %.1f%%", e.MountPoint, e.Percent, e.Max)
+}
+
+// Is lets callers use errors.Is(err, ErrExceeded).
+func (e *ExceededError) Is(target error) bool { return target == ErrExceeded }
 
 var mountEscapes = strings.NewReplacer(
 	`\040`, " ",
@@ -89,4 +118,33 @@ func ResolveMount(path string, entries []Entry) (Entry, error) {
 		return Entry{}, fmt.Errorf("no mount entry matches %q", path)
 	}
 	return best, nil
+}
+
+// PercentUsed reports used space as a percentage of total.
+func PercentUsed(total, free uint64) float64 {
+	if total == 0 || free >= total {
+		return 0
+	}
+	return float64(total-free) / float64(total) * 100
+}
+
+// Check compares a measurement against the configured maximum.
+func Check(u Usage, max float64) error {
+	if max <= 0 || max > 100 {
+		return fmt.Errorf("max must be between 0 and 100, got %v", max)
+	}
+	if u.Percent > max {
+		return &ExceededError{MountPoint: u.MountPoint, Percent: u.Percent, Max: max}
+	}
+	return nil
+}
+
+// Statfs measures the filesystem mounted at path.
+func Statfs(path string) (total, free uint64, err error) {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(path, &st); err != nil {
+		return 0, 0, err
+	}
+	block := uint64(st.Bsize)
+	return st.Blocks * block, st.Bavail * block, nil
 }
